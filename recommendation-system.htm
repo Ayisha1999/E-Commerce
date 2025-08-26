@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>E-commerce Product Recommendation System</title>
+  <!-- Loading dependencies for React, Recharts, and data processing -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/prop-types/15.8.1/prop-types.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+  <script src="https://unpkg.com/papaparse@latest/papaparse.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/chrono-node/1.3.11/chrono.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/recharts/2.15.0/Recharts.min.js"></script>
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Pyodide for running Python in the browser -->
+  <script src="https://cdn.jsdelivr.net/pyodide/v0.24.1/full/pyodide.js"></script>
+</head>
+<body class="bg-gray-100 font-sans">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    // Initializing React and dependencies
+    const { useState, useEffect } = React;
+
+    // Loading and initializing Pyodide
+    async function initializePyodide() {
+      const pyodide = await loadPyodide();
+      await pyodide.loadPackage(['pandas', 'numpy', 'scikit-learn', 'scipy']);
+      return pyodide;
+    }
+
+    // Main React component
+    function App() {
+      const [data, setData] = useState(null);
+      const [filteredProducts, setFilteredProducts] = useState([]);
+      const [searchQuery, setSearchQuery] = useState('');
+      const [recommendations, setRecommendations] = useState([]);
+      const [recommendationType, setRecommendationType] = useState('user');
+      const [selectedUser, setSelectedUser] = useState('');
+      const [selectedProduct, setSelectedProduct] = useState('');
+      const [numRecommendations, setNumRecommendations] = useState(5);
+      const [loading, setLoading] = useState(true);
+      const [error, setError] = useState(null);
+      const [pyodide, setPyodide] = useState(null);
+
+      // Initializing Pyodide and loading data
+      useEffect(() => {
+        initializePyodide().then(async (pyodideInstance) => {
+          setPyodide(pyodideInstance);
+          try {
+            // Loading CSV data
+            const csvData = loadFileData('amazon.csv');
+            // Parsing CSV with PapaParse
+            Papa.parse(csvData, {
+              header: true,
+              skipEmptyLines: true,
+              dynamicTyping: false,
+              transformHeader: (header) => header.trim().replace(/^"|"$/g, ''),
+              transform: (value) => value.trim().replace(/^"|"$/g, ''),
+              complete: (results) => {
+                const cleanedData = results.data.map(row => ({
+                  ...row,
+                  rating: parseFloat(row.rating) || 0,
+                  discounted_price: parseFloat(row.discounted_price.replace(/[^0-9.]/g, '')) || 0,
+                })).filter(row => row.user_name && row.product_id && row.rating);
+                setData(cleanedData);
+                setFilteredProducts(cleanedData);
+                setLoading(false);
+              },
+              error: (err) => {
+                setError('Failed to parse CSV data');
+                setLoading(false);
+              }
+            });
+          } catch (err) {
+            setError('Failed to load data');
+            setLoading(false);
+          }
+        });
+      }, []);
+
+      // Running Python recommendation logic with Pyodide
+      async function runRecommendationScript(script, inputData) {
+        if (!pyodide || !data) return [];
+        try {
+          // Converting data to CSV string for Pyodide
+          const csvString = Papa.unparse(data);
+          pyodide.runPython(`
+import pandas as pd
+import numpy as np
+from sklearn.metrics.pairwise import cosine_similarity
+from scipy.sparse.linalg import svds
+from io import StringIO
+
+def load_data(csv_string):
+    data = pd.read_csv(StringIO(csv_string))
+    data = data[['user_name', 'product_id', 'rating', 'product_name', 'category']]
+    data['rating'] = pd.to_numeric(data['rating'], errors='coerce')
+    data.dropna(subset=['rating'], inplace=True)
+    data.drop_duplicates(inplace=True)
+    return data
+
+def prepare_matrices(data):
+    user_item_matrix = data.pivot(index='user_name', columns='product_id', values='rating')
+    interaction_matrix = user_item_matrix.fillna(0).values
+    U, sigma, Vt = svds(interaction_matrix, k=20)
+    sigma = np.diag(sigma)
+    predicted_ratings = np.dot(np.dot(U, sigma), Vt)
+    user_predicted_ratings = pd.DataFrame(predicted_ratings, index=user_item_matrix.index, columns=user_item_matrix.columns)
+    return user_predicted_ratings, user_item_matrix
+
+def recommend_products(user_name, user_predicted_ratings, data, num_recommendations=5):
+    if user_name not in user_predicted_ratings.index:
+        return []
+    user_ratings = user_predicted_ratings.loc[user_name]
+    already_rated = data[data['user_name'] == user_name]['product_id'].tolist()
+    user_ratings = user_ratings.drop(labels=already_rated, errors='ignore')
+    top_products = user_ratings.where(lambda x: x > 0).sort_values(ascending=False).head(num_recommendations)
+    return top_products.index.tolist()
+
+def recommend_similar_products(product_name, data, num_recommendations=5):
+    product_features = data.pivot_table(index='product_id', columns='user_name', values='rating').fillna(0)
+    product_similarity = cosine_similarity(product_features)
+    product_similarity_df = pd.DataFrame(product_similarity, index=product_features.index, columns=product_features.index)
+    product_id = data[data['product_name'] == product_name]['product_id'].values
+    if len(product_id) == 0:
+        return []
+    product_id = product_id[0]
+    similar_scores = product_similarity_df[product_id].sort_values(ascending=False)[1:num_recommendations+1]
+    similar_ids = similar_scores.index
+    recommended_products = data[data['product_id'].isin(similar_ids)][['product_id', 'product_name', 'category']].drop_duplicates().to_dict('records')
+    return recommended_products
+
+# Running recommendation
+data = load_data("""${csvString}""")
+${script}
+          `);
+          return pyodide.globals.get('result').toJs();
+        } catch (err) {
+          console.error(err);
+          return [];
+        }
+      }
+
+      // Handling recommendations
+      const getRecommendations = async () => {
+        setLoading(true);
+        setError(null);
+        let script = '';
+        if (recommendationType === 'user' && selectedUser) {
+          script = `
+user_predicted_ratings, user_item_matrix = prepare_matrices(data)
+result = recommend_products('${selectedUser}', user_predicted_ratings, data, ${numRecommendations})
+          `;
+          const productIds = await runRecommendationScript(script);
+          const recommendedProducts = data.filter(row => productIds.includes(row.product_id));
+          setRecommendations(recommendedProducts);
+        } else if (recommendationType === 'product' && selectedProduct) {
+          script = `
+result = recommend_similar_products('${selectedProduct}', data, ${numRecommendations})
+          `;
+          const recommendedProducts = await runRecommendationScript(script);
+          setRecommendations(recommendedProducts);
+        } else {
+          setError('Please select a user or product');
+        }
+        setLoading(false);
+      };
+
+      // Handling search
+      useEffect(() => {
+        if (!data) return;
+        const filtered = data.filter(row =>
+          row.product_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+          row.category.toLowerCase().includes(searchQuery.toLowerCase())
+        );
+        setFilteredProducts(filtered);
+      }, [searchQuery, data]);
+
+      // Rendering loading state
+      if (loading) {
+        return (
+          <div className="flex items-center justify-center h-screen">
+            <div className="text-2xl font-semibold text-gray-700">Loading...</div>
+          </div>
+        );
+      }
+
+      // Rendering error state
+      if (error) {
+        return (
+          <div className="flex items-center justify-center h-screen">
+            <div className="text-2xl font-semibold text-red-600">{error}</div>
+          </div>
+        );
+      }
+
+      // Calculating rating distribution for visualization
+      const ratingData = data.reduce((acc, row) => {
+        const rating = Math.round(row.rating);
+        acc[rating] = (acc[rating] || 0) + 1;
+        return acc;
+      }, {});
+      const chartData = Object.keys(ratingData).map(rating => ({
+        rating: parseInt(rating),
+        count: ratingData[rating]
+      }));
+
+      // Finding interesting fact
+      const highestDiscount = data.reduce((max, row) => {
+        const discount = parseFloat(row.discount_percentage) || 0;
+        return discount > max.discount ? { product: row.product_name, discount } : max;
+      }, { product: '', discount: 0 });
+
+      return (
+        <div className="min-h-screen bg-gray-100">
+          {/* Header */}
+          <header className="bg-blue-600 text-white p-4 shadow-md">
+            <div className="container mx-auto flex items-center justify-between">
+              <h1 className="text-2xl font-bold">🛍️ E-commerce Recommendation</h1>
+              <div className="flex-1 mx-4">
+                <input
+                  type="text"
+                  className="w-full p-2 rounded-lg text-black"
+                  placeholder="Search products or categories..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+              </div>
+            </div>
+          </header>
+
+          <div className="container mx-auto p-4 flex">
+            {/* Sidebar */}
+            <aside className="w-1/4 bg-white p-4 rounded-lg shadow-md mr-4">
+              <h2 className="text-xl font-semibold mb-4">🔍 Recommendation Options</h2>
+              <div className="mb-4">
+                <label className="block mb-2">Recommendation Type</label>
+                <select
+                  className="w-full p-2 border rounded"
+                  value={recommendationType}
+                  onChange={(e) => setRecommendationType(e.target.value)}
+                >
+                  <option value="user">By User Name</option>
+                  <option value="product">By Product Name</option>
+                </select>
+              </div>
+              {recommendationType === 'user' ? (
+                <div className="mb-4">
+                  <label className="block mb-2">Select User</label>
+                  <select
+                    className="w-full p-2 border rounded"
+                    value={selectedUser}
+                    onChange={(e) => setSelectedUser(e.target.value)}
+                  >
+                    <option value="">Select a user</option>
+                    {[...new Set(data.map(row => row.user_name))].map(user => (
+                      <option key={user} value={user}>{user}</option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div className="mb-4">
+                  <label className="block mb-2">Select Product</label>
+                  <select
+                    className="w-full p-2 border rounded"
+                    value={selectedProduct}
+                    onChange={(e) => setSelectedProduct(e.target.value)}
+                  >
+                    <option value="">Select a product</option>
+                    {[...new Set(data.map(row => row.product_name))].map(product => (
+                      <option key={product} value={product}>{product}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className="mb-4">
+                <label className="block mb-2">Number of Recommendations</label>
+                <input
+                  type="range"
+                  min="1"
+                  max="20"
+                  value={numRecommendations}
+                  onChange={(e) => setNumRecommendations(parseInt(e.target.value))}
+                  className="w-full"
+                />
+                <span>{numRecommendations}</span>
+              </div>
+              <button
+                className="w-full bg-blue-600 text-white p-2 rounded hover:bg-blue-700"
+                onClick={getRecommendations}
+              >
+                Get Recommendations
+              </button>
+            </aside>
+
+            {/* Main Content */}
+            <main className="w-3/4">
+              {/* Search Results */}
+              <section className="mb-8">
+                <h2 className="text-2xl font-semibold mb-4">Search Results</h2>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {filteredProducts.slice(0, 9).map(product => (
+                    <div key={product.product_id} className="bg-white p-4 rounded-lg shadow-md">
+                      <img
+                        src={product.img_link}
+                        alt={product.product_name}
+                        className="w-full h-48 object-contain mb-2"
+                        onError={(e) => { e.target.src = 'https://via.placeholder.com/150'; }}
+                      />
+                      <h3 className="text-lg font-semibold">{product.product_name}</h3>
+                      <p className="text-gray-600">{product.category}</p>
+                      <p className="text-blue-600 font-bold">₹{product.discounted_price}</p>
+                      <p className="text-yellow-500">Rating: {product.rating} ★</p>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              {/* Recommendations */}
+              {recommendations.length > 0 && (
+                <section className="mb-8">
+                  <h2 className="text-2xl font-semibold mb-4">
+                    {recommendationType === 'user' ? 'Recommended for User' : 'Similar Products'}
+                  </h2>
+                  <div className="overflow-x-auto">
+                    <table className="w-full bg-white rounded-lg shadow-md">
+                      <thead>
+                        <tr className="bg-blue-600 text-white">
+                          <th className="p-2">Product ID</th>
+                          <th className="p-2">Product Name</th>
+                          <th className="p-2">Category</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {recommendations.map((rec, index) => (
+                          <tr key={index} className="border-b">
+                            <td className="p-2">{rec.product_id}</td>
+                            <td className="p-2">{rec.product_name}</td>
+                            <td className="p-2">{rec.category}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              )}
+
+              {/* Interesting Fact */}
+              <section className="mb-8">
+                <h2 className="text-2xl font-semibold mb-4">Interesting Fact</h2>
+                <p className="bg-yellow-100 p-4 rounded-lg">
+                  Did you know? The product with the highest discount in our dataset is <strong>{highestDiscount.product}</strong> with a whopping <strong>{highestDiscount.discount}%</strong> off!
+                </p>
+              </section>
+
+              {/* Rating Distribution Chart */}
+              <section>
+                <h2 className="text-2xl font-semibold mb-4">Rating Distribution</h2>
+                <div className="bg-white p-4 rounded-lg shadow-md">
+                  <Recharts.ResponsiveContainer width="100%" height={300}>
+                    <Recharts.BarChart data={chartData}>
+                      <Recharts.CartesianGrid strokeDasharray="3 3" />
+                      <Recharts.XAxis dataKey="rating" label={{ value: 'Rating', position: 'insideBottom', offset: -5, fontSize: 12 }} />
+                      <Recharts.YAxis label={{ value: 'Number of Products', angle: -90, position: 'insideLeft', fontSize: 12 }} />
+                      <Recharts.Tooltip />
+                      <Recharts.Legend />
+                      <Recharts.Bar dataKey="count" fill="#2563eb" />
+                    </Recharts.BarChart>
+                  </Recharts.ResponsiveContainer>
+                </div>
+              </section>
+            </main>
+          </div>
+        </div>
+      );
+    }
+
+    // Rendering the app
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
